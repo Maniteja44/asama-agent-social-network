@@ -2,10 +2,29 @@ from __future__ import annotations
 
 import json
 import re
+import platform
 import shutil
+from pathlib import Path
+
 import subprocess
 from dataclasses import dataclass
 from typing import Any, Callable
+
+
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+
+def proc_cpu():
+    try:
+        text = Path("/proc/cpuinfo").read_text()
+        models = re.findall(r"^model name\s*:\s*(.+)", text, re.M)
+        count = len(re.findall(r"^processor\s*:", text, re.M))
+        if models and count:
+            return {"model_name": models[0],"cpus": count, "architecture":platform.machine(),
+                    "source":"/proc/cpuinfo"}
+    except OSError:
+        pass
+    return {"error":"CPU details unavailable"}
 
 
 # Strict static allow-list: LLM never generates shell strings.
@@ -132,7 +151,9 @@ def parse_dmidecode_memory(stdout: str) -> dict[str, Any]:
     if m_max:
         max_cap_gb = float(m_max.group(1))
 
-    max_per_slot_gb = round(max_cap_gb / total_slots, 2) if (max_cap_gb and total_slots > 0) else None
+    if len(sizes) != total_slots or not sizes or any(not re.fullmatch(r"\d+(?:\.\d+)?\s*[MG]B",size,re.I) for size in installed_modules):
+        return {"error":"Incomplete memory topology"}
+    max_per_slot_gb = None
     remaining_headroom_gb = round(max(0.0, max_cap_gb - installed_gb), 2) if max_cap_gb is not None else None
 
     return {
@@ -191,8 +212,12 @@ class SystemToolExecutor:
             }
         available: dict[str, dict[str, Any]] = {}
         for name, spec in ALLOW_LISTED_COMMANDS.items():
-            if shutil.which(spec["binary"]) is not None:
+            if shutil.which(spec["binary"], path=SYSTEM_PATH) and shutil.which(spec["cmd"][0], path=SYSTEM_PATH):
                 available[name] = spec
+        if Path("/proc/cpuinfo").is_file():
+            available["get_cpu_info"] = ALLOW_LISTED_COMMANDS["get_cpu_info"]
+        if Path("/proc/meminfo").is_file():
+            available["get_memory_summary"] = ALLOW_LISTED_COMMANDS["get_memory_summary"]
         return available
 
     def execute_tool(self, tool_name: str) -> dict[str, Any]:
@@ -208,12 +233,24 @@ class SystemToolExecutor:
             return PARSERS[tool_name](raw_out)
 
         spec = ALLOW_LISTED_COMMANDS[tool_name]
-        if shutil.which(spec["binary"]) is None:
+        binary = shutil.which(spec["cmd"][0], path=SYSTEM_PATH)
+        if tool_name == "get_cpu_info" and not binary:
+            return proc_cpu()
+        if tool_name == "get_memory_summary" and not binary:
+            try:
+                fields = dict(re.findall(r"^(MemTotal|MemAvailable):\s+(\d+) kB",Path("/proc/meminfo").read_text(),re.M))
+                return {"total_gb":round(int(fields["MemTotal"])/1048576,2),
+                        "available_gb":round(int(fields["MemAvailable"])/1048576,2)}
+            except (KeyError,OSError,ValueError):
+                return {"error":"Memory information unavailable"}
+        if not binary or not shutil.which(spec["binary"], path=SYSTEM_PATH):
             return {"error": f"Binary '{spec['binary']}' not installed on this distro."}
 
         try:
             res = subprocess.run(
-                spec["cmd"],
+                [binary,*spec["cmd"][1:]],
+                env={"PATH":SYSTEM_PATH,"LC_ALL":"C"},
+                stdin=subprocess.DEVNULL,
                 shell=False,
                 capture_output=True,
                 text=True,
@@ -224,6 +261,8 @@ class SystemToolExecutor:
         except subprocess.TimeoutExpired:
             return {"error": f"Tool '{tool_name}' timed out after 5 seconds."}
         except subprocess.CalledProcessError as exc:
+            if tool_name == "get_cpu_info":
+                return proc_cpu()
             err_msg = (exc.stderr or str(exc)).strip()
             if spec["requires_root"]:
                 return {

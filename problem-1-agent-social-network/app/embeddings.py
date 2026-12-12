@@ -123,6 +123,19 @@ def embed_text(text: str, expand_cross_domain: bool = True) -> list[float]:
       2. Word unigram/bigram + character trigram hashed features
     """
     dim = settings.embedding_dim
+    if dim == 1536:
+        import httpx
+        import math
+        if not settings.openai_api_key:
+            raise RuntimeError("OpenAI embeddings require OPENAI_API_KEY")
+        response = httpx.post("https://api.openai.com/v1/embeddings", timeout=10,
+            headers={"Authorization": "Bearer " + settings.openai_api_key},
+            json={"model":"text-embedding-3-small","input":text,"dimensions":dim})
+        response.raise_for_status()
+        vector = response.json()["data"][0]["embedding"]
+        if len(vector) != dim or not all(math.isfinite(v) for v in vector):
+            raise ValueError("Invalid embedding")
+        return vector
     vec = [0.0] * dim
 
     # 1. Domain concept features (dims 0 .. CONCEPT_BLOCK_SIZE * len(CONCEPT_NAMES) - 1)

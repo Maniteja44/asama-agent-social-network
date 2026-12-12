@@ -26,6 +26,12 @@ class Database:
     """Thread-safe SQLite persistence layer mirroring the PostgreSQL+pgvector schema."""
 
     def __init__(self, db_path: str | None = None) -> None:
+        self.pg = None
+        if settings.database_url and not db_path:
+            from app.postgres import Backend
+            self.pg = Backend(settings.database_url)
+            self.init_schema()
+            return
         self.db_path = db_path or settings.database_path
         db_dir = os.path.dirname(os.path.abspath(self.db_path))
         os.makedirs(db_dir, exist_ok=True)
@@ -34,6 +40,10 @@ class Database:
 
     @contextmanager
     def connect(self):
+        if self.pg:
+            with self.pg.transaction() as session:
+                yield session
+            return
         with self._lock:
             conn = sqlite3.connect(self.db_path, check_same_thread=False)
             conn.row_factory = sqlite3.Row

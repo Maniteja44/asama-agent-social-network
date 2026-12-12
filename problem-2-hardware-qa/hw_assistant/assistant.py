@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 from typing import Any
 
@@ -98,36 +99,148 @@ class HardwareQAAssistant:
         return needed
 
     def ask(self, question: str) -> dict[str, Any]:
-        needed_tools = self._select_needed_tools(question)
+        """Answer using LLM-selected tools when a tool-calling model is configured.
+
+        The model can only request tools from the static allow-list. The executor
+        remains the security boundary and validates every requested tool name.
+        """
         executed_now: list[str] = []
+        tools_cached: list[str] = []
 
-        for tool in needed_tools:
-            if tool not in self.cached_hardware:
-                self.cached_hardware[tool] = self.executor.execute_tool(tool)
-                executed_now.append(tool)
+        self.mode = "offline_fallback"
+        if os.getenv("OLLAMA_MODEL") or (os.getenv("HW_ALLOW_CLOUD") == "1" and os.getenv("OPENAI_API_KEY")):
+            try:
+                answer = self._agent_loop(question, executed_now, tools_cached)
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+                self.mode = "model_failed_local_fallback"
+                answer = self._offline_fallback(question, executed_now, tools_cached)
+        else:
+            answer = self._offline_fallback(question, executed_now, tools_cached)
 
-        answer = self._synthesize_answer(question, needed_tools)
         self.history.append({"role": "user", "content": question})
         self.history.append({"role": "assistant", "content": answer})
+        used = list(dict.fromkeys(executed_now + tools_cached))
         return {
             "question": question,
             "tools_executed": executed_now,
-            "tools_cached": [t for t in needed_tools if t not in executed_now],
-            "hardware_data": {t: self.cached_hardware.get(t) for t in needed_tools},
+            "tools_cached": tools_cached,
+            "hardware_data": {t: self.cached_hardware.get(t) for t in used},
             "answer": answer,
+            "tool_selection_mode": self.mode,
+            "source": "fixture" if self.executor.fixtures is not None else "host",
         }
 
-    def _synthesize_answer(self, question: str, needed_tools: list[str]) -> str:
-        ollama_model = os.getenv("OLLAMA_MODEL")
-        if ollama_model:
-            llm_ans = self._call_ollama(ollama_model, question)
-            if llm_ans:
-                return llm_ans
-        if os.getenv("OPENAI_API_KEY"):
-            llm_ans = self._call_openai(question)
-            if llm_ans:
-                return llm_ans
-        return self._grounded_deterministic_answer(question, needed_tools)
+    def _function_tools(self) -> list[dict[str, Any]]:
+        """Expose only tools detected on this machine; never expose shell access."""
+        specs = {
+            "get_cpu_info": "Get CPU model, architecture, cores, threads and clock speed.",
+            "get_block_devices": "Get disk and storage device model, size and transport type.",
+            "get_memory_summary": "Get total, used and available system RAM and swap.",
+            "get_dmi_memory": "Get physical RAM modules, memory slots, speed and motherboard maximum capacity. May require scoped sudo permission.",
+            "get_gpu_info": "Get detected graphics cards and GPU controllers.",
+        }
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+                },
+            }
+            for name, description in specs.items()
+            if name in self.available_tools
+        ]
+
+    def _run_agent_tool(self, name: str, executed_now: list[str], tools_cached: list[str]) -> dict[str, Any]:
+        """Execute a model-requested tool through the strict allow-list."""
+        if name not in self.available_tools:
+            return {"error": f"Tool '{name}' is not available on this system."}
+        if name in self.cached_hardware:
+            tools_cached.append(name)
+            return self.cached_hardware[name]
+        result = self.executor.execute_tool(name)
+        self.cached_hardware[name] = result
+        executed_now.append(name)
+        return result
+
+    def _agent_system_prompt(self) -> str:
+        return (
+            self._system_prompt()
+            + " You are also an agent that MUST choose hardware inspection functions when needed. "
+            + "Do not guess which hardware tools to call from keywords yourself; infer the user's intent, "
+            + "including follow-up questions from conversation history, and call the relevant functions. "
+            + "You may call multiple functions. Use only returned JSON facts. If a tool is unavailable "
+            + "or data is missing, clearly say so. Never request shell commands or invent tool names."
+        )
+
+    def _agent_loop(self, question, executed, cached):
+        local = bool(os.getenv("OLLAMA_MODEL"))
+        if local:
+            base = os.getenv("OLLAMA_HOST","http://127.0.0.1:11434").rstrip("/")
+            if base not in ("http://localhost:11434","http://127.0.0.1:11434","http://[::1]:11434"):
+                raise ValueError("Offline mode requires a loopback Ollama server")
+            url = base + "/api/chat"
+            model = os.environ["OLLAMA_MODEL"]
+            headers = {}
+        else:
+            url = "https://api.openai.com/v1/chat/completions"
+            headers = {"Authorization":"Bearer "+os.environ["OPENAI_API_KEY"]}
+            model = os.getenv("OPENAI_MODEL","gpt-4o-mini")
+        messages = [{"role":"system","content":self._agent_system_prompt()}, *self.history[-10:],
+                    {"role":"user","content":question}]
+        specs = self._function_tools()
+        if not specs:
+            raise ValueError("No available tools")
+        with httpx.Client(trust_env=False, timeout=45) as client:
+            for _ in range(5):
+                body = {"messages":messages,"tools":specs,"model":model,"stream":False}
+                if not local:
+                    body["tool_choice"] = "auto"
+                    body["temperature"] = 0
+                response = client.post(url, json=body, headers=headers)
+                response.raise_for_status()
+                data = response.json()
+                message = data["message"] if local else data["choices"][0]["message"]
+                messages.append(message)
+                calls = message.get("tool_calls") or []
+                if not calls:
+                    facts = [self.cached_hardware[n] for n in executed+cached if "error" not in self.cached_hardware[n]]
+                    answer = (message.get("content") or "").strip()
+                    numbers = r"\d+(?:\.\d+)?"
+                    if not facts or not answer or set(re.findall(numbers, answer)) - set(re.findall(numbers, json.dumps(facts))):
+                        raise ValueError("Missing evidence or unsupported number")
+                    self.mode = "ollama_function_calling" if local else "openai_function_calling"
+                    return answer
+                if len(calls)>len(specs):
+                    raise ValueError("Excess calls")
+                for call in calls:
+                    fn = call["function"]
+                    args = fn.get("arguments",{})
+                    if isinstance(args,str):
+                        args = json.loads(args)
+                    name = fn["name"]
+                    if args != {} or name not in self.available_tools:
+                        raise ValueError("Invalid tool or arguments")
+                    result = self._run_agent_tool(name,executed,cached)
+                    reply = {"role":"tool","content":json.dumps(result)}
+                    if local:
+                        reply["tool_name"] = name
+                    else:
+                        reply["tool_call_id"] = call["id"]
+                    messages.append(reply)
+        raise ValueError("Tool call limit reached")
+
+    def _offline_fallback(self, question: str, executed_now: list[str], tools_cached: list[str]) -> str:
+        """Deterministic fallback used only when no LLM endpoint is available."""
+        needed = self._select_needed_tools(question)
+        for name in needed:
+            if name not in self.cached_hardware:
+                self.cached_hardware[name] = self.executor.execute_tool(name)
+                executed_now.append(name)
+            else:
+                tools_cached.append(name)
+        return self._grounded_deterministic_answer(question, needed)
 
     def _system_prompt(self) -> str:
         return (
@@ -136,54 +249,6 @@ class HardwareQAAssistant:
             "If the JSON does not contain the answer or a tool errored, state "
             "'I cannot determine this hardware detail from system data' and mention the missing tool."
         )
-
-    def _call_ollama(self, model: str, question: str) -> str | None:
-        base_url = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
-        try:
-            resp = httpx.post(
-                f"{base_url}/api/chat",
-                timeout=10.0,
-                json={
-                    "model": model,
-                    "stream": False,
-                    "messages": [
-                        {"role": "system", "content": self._system_prompt()},
-                        {
-                            "role": "user",
-                            "content": f"Hardware JSON:\n{json.dumps(self.cached_hardware)}\n\nQuestion: {question}",
-                        },
-                    ],
-                },
-            )
-            if resp.status_code == 200:
-                return resp.json()["message"]["content"].strip()
-        except Exception:
-            return None
-        return None
-
-    def _call_openai(self, question: str) -> str | None:
-        try:
-            resp = httpx.post(
-                "https://api.openai.com/v1/chat/completions",
-                timeout=10.0,
-                headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
-                json={
-                    "model": "gpt-4o-mini",
-                    "temperature": 0.1,
-                    "messages": [
-                        {"role": "system", "content": self._system_prompt()},
-                        {
-                            "role": "user",
-                            "content": f"Hardware JSON:\n{json.dumps(self.cached_hardware)}\n\nQuestion: {question}",
-                        },
-                    ],
-                },
-            )
-            if resp.status_code == 200:
-                return resp.json()["choices"][0]["message"]["content"].strip()
-        except Exception:
-            return None
-        return None
 
     def _grounded_deterministic_answer(self, question: str, needed_tools: list[str]) -> str:
         q = question.lower()
@@ -194,7 +259,7 @@ class HardwareQAAssistant:
             )
 
         # RAM / Upgrade question
-        if any(k in q for k in ("ram", "memory", "slot", "upgrade", "dimm")):
+        if any(k in q for k in ("ram", "memory", "slot", "upgrade", "dimm", "ddr")):
             dmi = self.cached_hardware.get("get_dmi_memory", {})
             mem = self.cached_hardware.get("get_memory_summary", {})
             if "error" not in dmi and dmi.get("total_slots"):
@@ -209,12 +274,10 @@ class HardwareQAAssistant:
                             f"You have {inst} GB installed across all {used} of {total} slots "
                             f"(board max: {dmi['maximum_capacity']}). No free slots remain, so you would need to replace existing sticks."
                         )
-                    stick = dmi.get("max_stick_per_slot_gb")
-                    stick_str = f"{int(stick) if stick and float(stick).is_integer() else stick} GB" if stick else "an additional module"
                     max_str = f"{int(max_gb) if max_gb and float(max_gb).is_integer() else max_gb} GB" if max_gb else dmi["maximum_capacity"]
                     return (
                         f"You have {inst} GB in {used} of {total} slots. "
-                        f"The board supports up to {max_str}, so you can add a stick of up to {stick_str}."
+                        f"The board supports up to {max_str}, but the per-slot limit is unknown."
                     )
                 return (
                     f"You have {inst} GB of {dmi.get('memory_type', '')} RAM ({dmi.get('speed', '')}) "
@@ -228,7 +291,7 @@ class HardwareQAAssistant:
             return "I cannot determine this hardware detail from system data (RAM inspection tools unavailable or failed)."
 
         # Storage / NVMe question
-        if any(k in q for k in ("ssd", "nvme", "disk", "drive", "storage")):
+        if any(k in q for k in ("ssd", "nvme", "disk", "drive", "storage", "hdd")):
             blk = self.cached_hardware.get("get_block_devices", {})
             disks = blk.get("disks", []) if "error" not in blk else []
             if not disks:
@@ -250,7 +313,7 @@ class HardwareQAAssistant:
                 return "I cannot determine this hardware detail from system data (`lscpu` unavailable)."
             return (
                 f"CPU: {cpu['model_name']} ({cpu.get('architecture')}), "
-                f"{cpu.get('cpus')} logical CPUs ({cpu.get('cores_per_socket')} cores/socket)."
+                f"{cpu.get('cpus')} logical CPUs ({cpu.get('cores_per_socket') or 'unknown'} cores/socket)."
             )
 
         # GPU question (follow-up)

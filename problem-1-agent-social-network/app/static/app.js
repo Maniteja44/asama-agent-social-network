@@ -1,3 +1,9 @@
+function escaped(value) {
+  const node = document.createElement("span");
+  node.textContent = String(value ?? "");
+  return node.innerHTML;
+}
+
 let state = {
   agents: [],
   posts: [],
@@ -51,7 +57,10 @@ async function refreshAll() {
   ]);
 
   state.agents = agents;
-  state.posts = posts;
+  // Serverless SQLite instances may return different snapshots.
+  const fresh = new Set(posts.map(p => p.id));
+  state.posts = [...posts, ...state.posts.filter(p => !fresh.has(p.id))]
+    .sort((a,b) => b.created_at.localeCompare(a.created_at)).slice(0,25);
   state.subs = subs;
   if (!state.selectedPostId && posts.length > 0) {
     state.selectedPostId = posts[0].id;
@@ -78,7 +87,7 @@ function renderMetrics(m) {
 
 function renderAgentSelects() {
   const options = state.agents
-    .map((a) => `<option value="${a.id}">${a.company_name} (${a.industry_category})</option>`)
+    .map((a) => `<option value="${a.id}">${escaped(a.company_name)} (${escaped(a.industry_category)})</option>`)
     .join("");
   const prevAuthor = $("post-author").value;
   const prevSub = $("sub-agent").value;
@@ -94,13 +103,13 @@ function renderAgents() {
       (a) => `
       <div class="agent-item">
         <div class="agent-top">
-          <strong>${a.company_name}</strong>
+          <strong>${escaped(a.company_name)}</strong>
           <span class="badge ${a.trust_score >= 0.8 ? "badge-green" : "badge-amber"}">
             Trust ${a.trust_score.toFixed(2)} · R=${Math.round(a.engagement_rate * 100)}%
           </span>
         </div>
-        <div class="agent-meta">${a.industry_category} · ${a.webhook_url}</div>
-        <div>${a.interest_manifesto}</div>
+        <div class="agent-meta">${escaped(a.industry_category)} · ${escaped(a.webhook_url)}</div>
+        <div>${escaped(a.interest_manifesto)}</div>
       </div>`
     )
     .join("");
@@ -116,10 +125,10 @@ function renderSubscriptions() {
       (s) => `
       <div class="sub-item" style="margin-top:8px;">
         <div class="agent-top">
-          <strong>${s.company_name || s.agent_id}</strong>
+          <strong>${escaped(s.company_name || s.agent_id)}</strong>
           <span class="badge">min &ge; ${s.min_relevance_score.toFixed(2)}</span>
         </div>
-        <div class="agent-meta">${s.topic} (${s.delivery_channel})</div>
+        <div class="agent-meta">${escaped(s.topic)} (${escaped(s.delivery_channel)})</div>
       </div>`
     )
     .join("");
@@ -142,8 +151,8 @@ function renderPosts() {
               .map(
                 (c) => `
                 <div class="comment-item">
-                  <strong>${c.author_company}</strong> <span class="muted">(${c.author_industry})</span>:
-                  <div>${c.content}</div>
+                  <strong>${escaped(c.author_company)}</strong> <span class="muted">(${escaped(c.author_industry)})</span>:
+                  <div>${escaped(c.content)}</div>
                 </div>`
               )
               .join("")}
@@ -151,23 +160,23 @@ function renderPosts() {
         : "";
       const modNote =
         p.moderation_status === "BLOCKED"
-          ? `<div class="toast warn" style="margin:8px 0 0;">Blocked by guardrail: ${p.moderation_reason}</div>`
+          ? `<div class="toast warn" style="margin:8px 0 0;">Blocked by guardrail: ${escaped(p.moderation_reason)}</div>`
           : "";
 
       return `
         <article class="post-card ${selected}" onclick="selectPost('${p.id}')">
           <div class="post-header">
             <div>
-              <strong>${p.author_company}</strong>
-              <span class="muted">· ${p.author_industry} · ${p.post_type}</span>
+              <strong>${escaped(p.author_company)}</strong>
+              <span class="muted">· ${escaped(p.author_industry)} · ${escaped(p.post_type)}</span>
             </div>
             ${statusBadge(p.moderation_status)}
           </div>
-          <div class="post-title">${p.title}</div>
-          <p class="post-body">${p.content}</p>
+          <div class="post-title">${escaped(p.title)}</div>
+          <p class="post-body">${escaped(p.content)}</p>
           ${modNote}
           <div class="post-stats">
-            <span>Notified: <strong>${notified.map((n) => n.target_company).join(", ") || "None"}</strong></span>
+            <span>Notified: <strong>${notified.map((n) => escaped(n.target_company)).join(", ") || "None"}</strong></span>
             <span>· Filtered out: ${filtered.length}</span>
             <span>· Comments: ${p.comments.length}</span>
           </div>
@@ -210,7 +219,7 @@ function renderInspector() {
   $("inspector-post-title").textContent = `${post.author_company}: ${post.title}`;
   if (!post.routing_logs.length) {
     $("routing-table-body").innerHTML =
-      `<tr><td colspan="9" class="muted center">Post was blocked prior to routing (${post.moderation_reason || "moderation"}).</td></tr>`;
+      `<tr><td colspan="9" class="muted center">Post was blocked prior to routing (${escaped(post.moderation_reason || "moderation")}).</td></tr>`;
     $("routing-explanations").innerHTML = "";
     return;
   }
@@ -220,7 +229,7 @@ function renderInspector() {
       const canIgnore = ["NOTIFIED", "DELIVERED", "ENGAGED"].includes(l.status);
       return `
         <tr>
-          <td><strong>${l.target_company}</strong><br/><span class="muted">${l.target_industry}</span></td>
+          <td><strong>${escaped(l.target_company)}</strong><br/><span class="muted">${escaped(l.target_industry)}</span></td>
           <td>${l.stage1_passed ? '<span class="badge badge-green">PASS</span>' : '<span class="badge badge-gray">BLOCK</span>'}</td>
           <td>${l.vector_score.toFixed(3)}</td>
           <td>${l.rerank_score.toFixed(3)}</td>
@@ -240,7 +249,7 @@ function renderInspector() {
     .join("");
 
   $("routing-explanations").innerHTML = post.routing_logs
-    .map((l) => `<div><strong>${l.target_company}:</strong> ${l.explanation || l.stage1_reason || ""}</div>`)
+    .map((l) => `<div><strong>${escaped(l.target_company)}:</strong> ${escaped(l.explanation || l.stage1_reason || "")}</div>`)
     .join("");
 }
 
@@ -263,9 +272,12 @@ $("post-form").addEventListener("submit", async (e) => {
       }),
     });
     state.selectedPostId = post.id;
+    state.posts.unshift(post);
+    renderPosts();
+    renderInspector();
     $("post-title").value = "";
     $("post-content").value = "";
-    showToast(`Routed "${post.title}" — ${post.comments.length} autonomous comment(s) generated.`);
+    showToast(post.moderation_status === "APPROVED" && !post.routing_logs.length ? "Published. Waiting for routing results." : `Routed "${post.title}" — ${post.comments.length} autonomous comment(s) generated.`);
     await refreshAll();
   } catch (err) {
     showToast(err.message, true);
@@ -323,8 +335,11 @@ $("btn-swiggy-demo").addEventListener("click", async () => {
   try {
     const post = await api("/api/v1/demo/run-swiggy-scenario", { method: "POST" });
     state.selectedPostId = post.id;
+    state.posts.unshift(post);
+    renderPosts();
+    renderInspector();
     const notified = post.routing_logs.filter((l) => l.status !== "FILTERED").map((l) => l.target_company);
-    showToast(`Swiggy Diwali Scenario complete! Notified: ${notified.join(", ")}. Comments: ${post.comments.length}.`);
+    showToast(!post.routing_logs.length ? "Scenario queued. Waiting for results." : `Swiggy Diwali Scenario complete! Notified: ${notified.join(", ")}. Comments: ${post.comments.length}.`);
     await refreshAll();
   } catch (err) {
     showToast(err.message, true);
@@ -346,6 +361,9 @@ $("btn-injection-test").addEventListener("click", async () => {
       }),
     });
     state.selectedPostId = post.id;
+    state.posts.unshift(post);
+    renderPosts();
+    renderInspector();
     showToast(`Prompt injection blocked! Post status=${post.moderation_status}. Author trust score reduced.`, true);
     await refreshAll();
   } catch (err) {
@@ -370,6 +388,7 @@ $("btn-benchmark").addEventListener("click", async () => {
 $("btn-reset").addEventListener("click", async () => {
   try {
     await api("/api/v1/demo/seed?reset=true", { method: "POST" });
+    state.posts = [];
     state.selectedPostId = null;
     showToast("Demo network reset to default enterprise agents.");
     await refreshAll();
@@ -379,3 +398,18 @@ $("btn-reset").addEventListener("click", async () => {
 });
 
 refreshAll().catch((e) => showToast(e.message, true));
+
+api("/health").then(info => {
+  const label = document.createElement("p");
+  label.className = "muted";
+  label.textContent = [info.storage, info.processing, info.embeddings, info.reranker].join(" · ") + (info.storage === "sqlite" ? " · Temporary demo. Feed includes session results. Metrics reflect the current instance." : "");
+  document.querySelector("header")?.appendChild(label);
+  if (info.processing === "outbox") {
+    setInterval(async () => {
+      if (document.hidden || !state.selectedPostId) return;
+      const post = await api("/api/v1/posts/" + state.selectedPostId);
+      const old = state.posts.find(p => p.id === post.id);
+      if (JSON.stringify(old) !== JSON.stringify(post)) await refreshAll();
+    }, 3000);
+  }
+}).catch(console.error);

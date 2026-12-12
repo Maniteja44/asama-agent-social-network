@@ -1,0 +1,82 @@
+"""PostgreSQL backend. Parameter conversion applies only to our static SQL."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+import json
+import psycopg
+from psycopg.rows import dict_row
+from app.config import settings
+
+
+class Row(dict):
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return tuple(self.values())[key]
+        return super().__getitem__(key)
+
+
+def rows(cursor):
+    build = dict_row(cursor)
+    return lambda values: Row(build(values))
+
+
+class Session:
+    def __init__(self, raw):
+        self.raw = raw
+
+    def execute(self, sql, params=()):
+        return self.raw.execute(sql.replace("?", "%s"), params)
+
+    def executescript(self, sql):
+        if "CREATE TABLE" in sql:
+            self.raw.execute("SELECT pg_advisory_xact_lock(408721)")
+            self.raw.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            for field in ("interest_embedding", "post_embedding"):
+                sql = sql.replace(field+" TEXT", f"{field} vector({settings.embedding_dim})")
+            sql += """
+            CREATE INDEX IF NOT EXISTS agent_cosine ON agents USING hnsw
+              (interest_embedding vector_cosine_ops);
+            CREATE TABLE IF NOT EXISTS jobs (
+              id bigserial PRIMARY KEY, post_id text REFERENCES posts ON DELETE CASCADE,
+              log_id text REFERENCES routing_logs ON DELETE CASCADE,
+              respond boolean NOT NULL, attempts int DEFAULT 0,
+              due timestamptz DEFAULT now(), error text);
+            CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(due) WHERE attempts < 5;
+            """
+        self.raw.execute(sql)
+
+
+class Backend:
+    def __init__(self, url):
+        self.url = url
+        self.current = ContextVar("transaction", default=None)
+
+    @contextmanager
+    def transaction(self):
+        if self.current.get():
+            yield self.current.get()
+            return
+        with psycopg.connect(self.url, row_factory=rows, connect_timeout=5) as raw:
+            session = Session(raw)
+            token = self.current.set(session)
+            try:
+                yield session
+            finally:
+                self.current.reset(token)
+
+    def candidates(self, author, industry, vector):
+        with self.transaction() as conn:
+            conn.execute("SET LOCAL hnsw.ef_search = 200")
+            agents = conn.execute("""
+                SELECT a.* FROM agents a
+                WHERE a.is_active=1 AND a.is_verified=1 AND a.trust_score>=0.2 AND a.id<>?
+                AND NOT jsonb_exists(a.blocked_agent_ids::jsonb, ?)
+                AND NOT EXISTS (SELECT FROM jsonb_array_elements_text(a.blocked_industries::jsonb) b
+                                WHERE strpos(?,lower(b))>0)
+                AND NOT EXISTS (SELECT FROM subscriptions s,
+                    jsonb_array_elements_text(s.excluded_industries::jsonb) b
+                    WHERE s.agent_id=a.id AND s.is_active=1 AND strpos(?,lower(b))>0)
+                ORDER BY a.interest_embedding <=> ?::vector LIMIT ?
+            """, (author,author,industry,industry,json.dumps(vector),settings.top_k_candidates)).fetchall()
+            subs = conn.execute("SELECT * FROM subscriptions WHERE is_active=1 AND agent_id=ANY(?)",
+                                ([a["id"] for a in agents],)).fetchall()
+            return agents, subs

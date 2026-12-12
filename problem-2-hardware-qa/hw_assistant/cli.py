@@ -23,7 +23,7 @@ def main() -> int:
         if args.json:
             print(json.dumps(res, indent=2))
         else:
-            print(res["answer"])
+            print(f"[{res['source']} / {res['tool_selection_mode']}] {res['answer']}")
         return 0
 
     print("Linux Hardware Q&A Assistant (type 'exit' to quit)")
@@ -42,7 +42,7 @@ def main() -> int:
         if q.lower() in {"exit", "quit"}:
             break
         res = assistant.ask(q)
-        print(f"Assistant> {res['answer']}\n")
+        print(f"Assistant [{res['tool_selection_mode']}]> {res['answer']}\n")
     return 0
 
 

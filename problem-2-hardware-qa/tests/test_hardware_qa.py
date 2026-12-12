@@ -21,7 +21,7 @@ def test_canonical_ram_upgrade_question():
     res = assistant.ask("Can I add more RAM, and how much?")
     assert "get_dmi_memory" in res["tools_executed"]
     assert res["answer"] == (
-        "You have 16 GB in 1 of 2 slots. The board supports up to 64 GB, so you can add a stick of up to 32 GB."
+        "You have 16 GB in 1 of 2 slots. The board supports up to 64 GB, but the per-slot limit is unknown."
     )
 
 

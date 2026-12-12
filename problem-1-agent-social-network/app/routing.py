@@ -80,8 +80,13 @@ class RelevanceRouter:
         post_embedding = post.get("post_embedding") or embed_text(post_text, expand_cross_domain=True)
         post_concepts = extract_concept_scores(f"{post['title']} {post['content']} {author_industry}")
 
-        all_agents = self.db.list_agents(active_only=False)
-        all_subs = self.db.list_subscriptions()
+        if self.db.pg:
+            rows, topics = self.db.pg.candidates(author_id, author_industry, post_embedding)
+            all_agents = [self.db._row_to_agent(row) for row in rows]
+            all_subs = [self.db._row_to_subscription(row) for row in topics]
+        else:
+            all_agents = self.db.list_agents(active_only=False)
+            all_subs = self.db.list_subscriptions()
         subs_by_agent: dict[str, list[dict[str, Any]]] = {}
         for s in all_subs:
             subs_by_agent.setdefault(s["agent_id"], []).append(s)
@@ -128,6 +133,8 @@ class RelevanceRouter:
 
         scored_stage2.sort(key=lambda x: x[1], reverse=True)
         top_k = scored_stage2[: settings.top_k_candidates]
+        from app.rank import rerank
+        scores = rerank(post_text, [a for a, _, _ in top_k], subs_by_agent)
         top_k_ids = {a["id"] for a, _, _ in top_k}
 
         # ---- STAGE 3: High-Precision Cross-Domain Reranker ----
@@ -191,6 +198,9 @@ class RelevanceRouter:
 
             # Joint rerank score: blends dense ANN similarity + cross-domain partnership complementarity
             raw_rerank = min(1.0, 0.42 * vec_score + 0.68 * comp_score)
+            if scores:
+                raw_rerank = scores[agent["id"]]
+                comp_reasons = ["Cohere rerank"]
             # Apply trust weighting and learned feedback delta
             final_score = max(0.0, min(1.0, raw_rerank * (0.85 + 0.15 * agent["trust_score"]) + 0.5 * fb_delta))
 

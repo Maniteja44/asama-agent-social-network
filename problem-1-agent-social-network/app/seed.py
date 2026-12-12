@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from app.db import Database
@@ -98,6 +99,7 @@ def seed_default_network(db: Database, reset: bool = False) -> dict[str, Any]:
         api_key = generate_api_key()
         secret = generate_webhook_secret()
         agent = db.create_agent(
+            agent_id=str(uuid.uuid5(uuid.NAMESPACE_URL, "asama-demo/" + spec["company_name"])),
             company_name=spec["company_name"],
             industry_category=spec["industry_category"],
             webhook_url=spec["webhook_url"],

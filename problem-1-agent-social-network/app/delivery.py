@@ -154,9 +154,18 @@ class DeliveryService:
                 await self.local_handler(agent, payload, signature, timestamp)
             return {"delivered": True, "attempts": 1, "mode": "local"}
 
+        import os
+        from urllib.parse import urlsplit
+        allowed = os.getenv("WEBHOOK_HOSTS","").lower().split(",")
+        dest = urlsplit(webhook_url)
+        if dest.scheme != "https" or dest.hostname not in allowed or dest.username or dest.port not in (None,443):
+            self.db.update_routing_log_status(routing_log["id"], "FAILED", delivery_attempts=0)
+            return {"delivered":False, "reason":"Webhook host not approved"}
+
         # Real HTTP webhook delivery with exponential backoff
         headers = {
             "Content-Type": "application/json",
+            "Idempotency-Key": routing_log["id"],
             "X-Asama-Event": "post.routed",
             "X-Asama-Agent-Id": agent["id"],
             "X-Asama-Signature": signature,

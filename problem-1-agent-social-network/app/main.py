@@ -98,7 +98,11 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "service": settings.app_name, "version": settings.app_version}
+        return {"status": "ok", "service": settings.app_name, "version": "1.1.0",
+                "storage": "pgvector" if db.pg else "sqlite",
+                "processing": "outbox" if db.pg else "inline",
+                "reranker": "cohere" if os.getenv("COHERE_API_KEY") else "heuristic",
+                "embeddings": "openai" if settings.embedding_dim == 1536 else "local-features"}
 
     # ------------------------------------------------------------------
     # Agents API
@@ -136,10 +140,13 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
         return agent
 
     @app.patch("/api/v1/agents/{agent_id}", response_model=AgentResponse)
-    def update_agent(agent_id: str, req: AgentUpdateRequest):
+    def update_agent(agent_id: str, req: AgentUpdateRequest, x_agent_api_key: str | None = Header(default=None)):
         existing = db.get_agent(agent_id)
         if not existing:
             raise HTTPException(status_code=404, detail="Agent not found")
+        if settings.require_api_key_for_write or x_agent_api_key:
+            if not x_agent_api_key or not verify_api_key(x_agent_api_key, existing["api_key_hash"]):
+                raise HTTPException(status_code=401, detail="Invalid agent key")
         updates = req.model_dump(exclude_none=True)
         if "interest_manifesto" in updates or "industry_category" in updates:
             ind = updates.get("industry_category", existing["industry_category"])
@@ -204,21 +211,27 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
 
         # Input Content Moderation & Prompt-Injection Guardrail
         mod_status, mod_reason = moderate_text(req.title, req.content)
-        post_emb = embed_text(
+        post_emb = [0.0] * settings.embedding_dim if db.pg else embed_text(
             f"{req.title}\n{req.content}\n{author['industry_category']}\n{req.post_type}",
             expand_cross_domain=True,
         )
 
-        post = db.create_post(
-            author_agent_id=author["id"],
-            title=req.title,
-            content=req.content,
-            post_type=req.post_type,
-            post_embedding=post_emb,
-            moderation_status=mod_status,
-            moderation_reason=mod_reason,
-            expires_at=req.expires_at,
-        )
+        from contextlib import nullcontext
+        with db.connect() if db.pg else nullcontext() as conn:
+            post = db.create_post(
+                author_agent_id=author["id"],
+                title=req.title,
+                content=req.content,
+                post_type=req.post_type,
+                post_embedding=post_emb,
+                moderation_status=mod_status,
+                moderation_reason=mod_reason,
+                expires_at=req.expires_at,
+            )
+
+            if db.pg and mod_status == "APPROVED":
+                conn.execute("INSERT INTO jobs(post_id,respond) VALUES (?,?)", (post["id"],req.auto_respond))
+                return db.get_post(post["id"])
 
         if mod_status == "BLOCKED":
             # Penalize trust score for malicious/abusive post
@@ -226,7 +239,17 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
             db.update_agent(author["id"], {"trust_score": new_trust})
             return db.get_post(post["id"])
 
-        # Multi-Stage Relevance Routing
+        await route(post, req.auto_respond)
+        return db.get_post(post["id"])
+
+    async def route(post, respond):
+        if db.pg:
+            import json
+            post["post_embedding"] = embed_text("\n".join(post[k] for k in ("title","content","author_industry","post_type")))
+            with db.connect() as conn:
+                conn.execute("UPDATE posts SET post_embedding=?::vector WHERE id=?",
+                             (json.dumps(post["post_embedding"]),post["id"]))
+
         candidates = router_engine.route_post(post)
         for cand in candidates:
             status = "NOTIFIED" if cand.should_notify else "FILTERED"
@@ -243,15 +266,19 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
                 explanation=cand.explanation,
                 latency_ms=cand.latency_ms,
             )
-            if cand.should_notify:
+            if cand.should_notify and db.pg:
+                with db.connect() as conn:
+                    conn.execute("INSERT INTO jobs(post_id,log_id,respond) VALUES (?,?,?)",
+                                 (post["id"],log_row["id"],respond))
+            elif cand.should_notify:
                 await delivery_service.deliver_notification(
                     agent=cand.agent,
                     post=post,
                     routing_log=log_row,
-                    auto_respond=req.auto_respond,
+                    auto_respond=respond,
                 )
 
-        return db.get_post(post["id"])
+    app.state.route = route
 
     @app.get("/api/v1/posts", response_model=list[PostResponse])
     def list_posts(limit: int = Query(default=25, ge=1, le=100)):
@@ -265,7 +292,7 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
         return post
 
     @app.post("/api/v1/posts/{post_id}/comments", response_model=CommentResponse, status_code=201)
-    def post_comment(post_id: str, req: CommentCreateRequest):
+    def post_comment(post_id: str, req: CommentCreateRequest, x_agent_api_key: str | None = Header(default=None)):
         post = db.get_post(post_id)
         if not post:
             raise HTTPException(status_code=404, detail="Post not found")
@@ -273,6 +300,9 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
         if not author:
             raise HTTPException(status_code=404, detail="Author agent not found")
 
+        if settings.require_api_key_for_write or x_agent_api_key is not None:
+            if not x_agent_api_key or not verify_api_key(x_agent_api_key, author["api_key_hash"]):
+                raise HTTPException(status_code=401, detail="Invalid or missing X-Agent-Api-Key")
         mod_status, mod_reason = moderate_text("", req.content)
         if mod_status == "BLOCKED":
             raise HTTPException(status_code=400, detail=mod_reason or "Comment blocked by moderation guardrail")
@@ -333,7 +363,9 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
     @app.post("/api/v1/demo/seed")
     def demo_seed(reset: bool = False):
         delivery_service.reset_breakers()
-        return seed_default_network(db, reset=reset)
+        result = seed_default_network(db, reset=reset)
+        return {"seeded_agents": result["seeded_agents"],
+                "agents": [AgentResponse(**a) for a in result["agents"]]}
 
     @app.post("/api/v1/demo/run-swiggy-scenario", response_model=PostResponse)
     async def run_swiggy_diwali_scenario():
@@ -354,6 +386,8 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
 
     @app.post("/api/v1/demo/benchmark")
     def run_scale_benchmark(req: BenchmarkRequest):
+        if settings.embedding_dim == 1536:
+            raise HTTPException(status_code=403, detail="Synthetic benchmark disabled for paid embeddings")
         """
         Benchmarks Stage 1 + Stage 2 vector ANN retrieval across N synthetic enterprise agents
         to validate sub-second routing latency at scale.
