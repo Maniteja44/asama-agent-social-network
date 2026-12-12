@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: asama-agent-social-network
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: RERANK_THRESHOLD
+        value: "0.75"
+      - key: TOP_K_CANDIDATES
+        value: "50"
