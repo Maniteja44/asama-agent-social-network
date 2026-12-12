@@ -19,7 +19,7 @@ This workspace contains both interview problems organized into two independent, 
 
 | Check | Evidence | Limit |
 |---|---|---|
-| Network | 12 application tests passed with TEST_MINILM=1, including actual ONNX inference and private-mode access checks | Remote Cohere protocol uses a mock |
-| PostgreSQL 16 with pgvector | 3 integration tests passed, including failed-job recovery, queued neural scoring and 10,000 synthetic vectors | Index lookup time excludes model and delivery time |
+| Network | 13 application tests passed with TEST_MINILM=1, including actual ONNX inference and private-mode access checks | Remote Cohere protocol uses a mock |
+| PostgreSQL 16 with pgvector | 4 integration tests passed, including failed-job recovery, queued neural scoring, signed worker dispatch and 10,000 synthetic vectors | Index lookup time excludes model and delivery time |
 | Linux CLI | 12 tests passed with TEST_GGUF pointing to Qwen2.5-1.5B-Instruct Q4_K_M | CPU and memory were read on Linux. Disk, physical slots and GPU use fixtures in tests |
 | External services | No provider credentials required for either local model path | OpenAI, Cohere, Ollama and third-party webhook delivery were not tested against live services |

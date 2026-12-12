@@ -4,9 +4,17 @@
     {
       "src": "api/index.py",
       "use": "@vercel/python"
+    },
+    {
+      "src": "api/worker.py",
+      "use": "@vercel/python"
     }
   ],
   "routes": [
+    {
+      "src": "/api/worker/?",
+      "dest": "api/worker.py"
+    },
     {
       "src": "/(.*)",
       "dest": "api/index.py"

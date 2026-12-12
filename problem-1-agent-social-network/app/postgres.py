@@ -81,3 +81,23 @@ class Backend:
             subs = conn.execute("SELECT * FROM subscriptions WHERE is_active=1 AND agent_id=ANY(?)",
                                 ([a["id"] for a in agents],)).fetchall()
             return agents, subs
+
+    def record_candidates(self, post_id, candidates, respond):
+        """Pipeline writes within the same transaction as the route job."""
+        from uuid import uuid4
+        from app.db import utc_now_iso
+        logs, jobs = [], []
+        for c in candidates:
+            log_id = str(uuid4())
+            logs.append((log_id,post_id,c.agent["id"],int(c.stage1_passed),c.stage1_reason,
+                         c.vector_score,c.rerank_score,c.feedback_adjustment,c.final_score,
+                         "NOTIFIED" if c.should_notify else "FILTERED",c.explanation,c.latency_ms,utc_now_iso()))
+            if c.should_notify:
+                jobs.append((post_id,log_id,respond))
+        with self.transaction() as conn, conn.raw.cursor() as cur:
+            cur.executemany("""INSERT INTO routing_logs
+                (id,post_id,target_agent_id,stage1_passed,stage1_reason,vector_score,rerank_score,
+                 feedback_adjustment,final_score,status,explanation,latency_ms,created_at)
+                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",logs)
+            if jobs:
+                cur.executemany("INSERT INTO jobs(post_id,log_id,respond) VALUES (%s,%s,%s)",jobs)

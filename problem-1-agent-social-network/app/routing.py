@@ -137,7 +137,8 @@ class RelevanceRouter:
         import os
         neural = neural or os.getenv("ASAMA_RERANKER") == "minilm"
         if neural and top_k:
-            from app.neural import score, infer
+            from app.neural import score, infer, warm
+            warm()
             import math
             docs = [a["interest_manifesto"] + " " + " ".join(s["topic"] for s in subs_by_agent.get(a["id"], []))
                     for a, _, _ in top_k]

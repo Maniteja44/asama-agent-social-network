@@ -17,7 +17,7 @@ MODELS = {
         "c80a8b34256ea453093d612e3ac48d3d965a0c0a48c7906709af8b8e28461bf9",
         "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"),
 }
-_lock = threading.Lock()
+_locks = {k:threading.Lock() for k in MODELS}
 
 
 def artifact(kind, filename, digest):
@@ -58,7 +58,7 @@ def load(kind):
 
 def infer(kind, inputs):
     import numpy as np
-    with _lock:
+    with _locks[kind]:
         model, tok = load(kind)
     tokens = tok.encode_batch(inputs)
     batch = {key: np.asarray([getattr(t, attr) for t in tokens], dtype=np.int64)
@@ -72,12 +72,38 @@ def infer(kind, inputs):
     return (pooled / np.linalg.norm(pooled, axis=1, keepdims=True)).tolist()
 
 
+@lru_cache(maxsize=1)
+def warm():
+    def prepare(kind):
+        with _locks[kind]:
+            load(kind)
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(prepare,MODELS))
+
+
 def encode(text):
     return infer("sentence-transformers", [text])[0]
 
 
+def prepare_demo():
+    # Best effort after HTML is sent. Scoring still requires verified weights.
+    try:
+        warm()
+    except Exception:
+        import logging
+        logging.warning("MiniLM preload unavailable, will retry on demand")
+
+
 def score(query, documents):
-    return infer("cross-encoder", [(query, doc) for doc in documents])
+    # Group similar lengths to avoid padding all 50 pairs to the longest profile.
+    order = sorted(range(len(documents)), key=lambda i: len(documents[i]), reverse=True)
+    scores = [0.0]*len(order)
+    for start in range(0,len(order),10):
+        group = order[start:start+10]
+        values = infer("cross-encoder", [(query,documents[i]) for i in group])
+        for i, value in zip(group,values):
+            scores[i] = value
+    return scores
 
 
 if __name__ == "__main__":

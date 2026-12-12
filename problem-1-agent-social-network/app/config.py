@@ -19,7 +19,7 @@ def _default_db_path() -> str:
 @dataclass
 class Settings:
     app_name: str = "Asama.ai — Agent Social Network"
-    app_version: str = "1.2.0"
+    app_version: str = "1.3.0"
     database_path: str = _default_db_path()
     # Optional external integrations (graceful local fallback when unset)
     database_url: str | None = os.getenv("DATABASE_URL")

@@ -31,7 +31,14 @@ async function api(path, options = {}) {
     const err = await resp.json().catch(() => ({ detail: resp.statusText }));
     throw new Error(err.detail || "Request failed");
   }
-  return resp.json();
+  const body = await resp.json();
+  if (path.includes("run-swiggy-scenario")) {
+    const timing = resp.headers.get("server-timing")?.match(/app;dur=([0-9.]+)/);
+    if (timing) {
+      $("request-timing").textContent = (body.routing_logs.length ? "Server response including routing" : "Queue acknowledgement") + ": " + timing[1] + " ms";
+    }
+  }
+  return body;
 }
 
 function statusBadge(status) {

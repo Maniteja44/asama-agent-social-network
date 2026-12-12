@@ -141,3 +141,19 @@ Ready-to-deploy configs are included for:
 - **Render:** Connect the GitHub repo and use [render.yaml](render.yaml).
 - **Railway / Heroku:** Uses [Procfile](Procfile).
 - **Docker:** `docker build -t asama-network . && docker run -p 8000:8000 asama-network`.
+
+## Serverless worker and timing checks
+
+With DATABASE_URL configured, the API commits a PostgreSQL job before acknowledging an approved post. On Vercel the API uses a post-response task to wake the dedicated /api/worker function. It authenticates the wake with a short-lived HMAC derived from the shared database secret. Only the database supplies job payloads. GET /api/worker reports configuration, not job completion. Verify delivery by reading the resulting post, logs and comments. If the function is unreachable, the API attempts the same bounded drain after the response.
+
+This worker runs on demand. Each invocation handles up to 32 jobs with a time budget. If a function stops early, pending jobs remain for the next wake. For continuous recovery with no incoming traffic, run python -m app.worker on a persistent host. Local Compose uses this separate process. ASAMA_ON_DEMAND=1 enables the bounded fallback for local tests without a worker process.
+
+The demo shows server processing time from Server-Timing. Under PostgreSQL an acknowledgement measures enqueue latency only. The benchmark below explicitly drains the queue and verifies a reply. It runs one initial request and ten repeats in-process, excluding internet transit, cold model downloads and any external queue scheduling.
+
+```bash
+python benchmark.py
+# Use a fresh, disposable pgvector database for the following test.
+ASAMA_TEST_PG=1 BENCH_10K=1 ASAMA_EMBEDDINGS=minilm DATABASE_URL="$TEST_DATABASE_URL" python benchmark.py
+```
+
+The scale run adds 9,994 synthetic profiles with random vectors to the six demo profiles and requires 50 routing records per request. It measures execution cost, not ranking quality. It leaves the test data in the disposable database. Do not run it against production.

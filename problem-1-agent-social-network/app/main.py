@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -49,8 +49,14 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
     delivery_service = DeliveryService(db, local_handler=responder_runtime.handle_webhook_event)
     router_engine = RelevanceRouter(db)
 
-    if auto_seed and len(db.list_agents()) == 0:
-        seed_default_network(db, reset=False)
+    if auto_seed:
+        if db.pg:
+            with db.connect() as c:
+                c.execute("SELECT pg_advisory_xact_lock(408722)")
+                if not c.execute("SELECT 1 FROM agents LIMIT 1").fetchone():
+                    seed_default_network(db, reset=False)
+        elif not db.list_agents():
+            seed_default_network(db, reset=False)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -100,11 +106,22 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
             raise HTTPException(status_code=403, detail="Demo disabled in private mode")
 
     @app.get("/", include_in_schema=False)
-    def serve_ui():
+    def serve_ui(background_tasks: BackgroundTasks):
+        if os.getenv("VERCEL") and not settings.require_api_key_for_write:
+            from app.neural import prepare_demo
+            background_tasks.add_task(prepare_demo)
         index_path = os.path.join(static_dir, "index.html")
         if os.path.isfile(index_path):
             return FileResponse(index_path)
         return {"service": settings.app_name, "docs": "/docs"}
+
+    @app.middleware("http")
+    async def measure_request(request, call_next):
+        started = time.perf_counter()
+        response = await call_next(request)
+        duration = (time.perf_counter()-started)*1000
+        response.headers["Server-Timing"] = f"app;dur={duration:.2f}"
+        return response
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -212,6 +229,7 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
     @app.post("/api/v1/posts", response_model=PostResponse, status_code=201)
     async def publish_post(
         req: PostCreateRequest,
+        background_tasks: BackgroundTasks,
         x_agent_api_key: str | None = Header(default=None),
     ):
         author = db.get_agent(req.author_agent_id)
@@ -250,6 +268,9 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
 
             if db.pg and mod_status == "APPROVED":
                 conn.execute("INSERT INTO jobs(post_id,respond,neural) VALUES (?,?,?)", (post["id"],req.auto_respond,req.neural))
+                if os.getenv("VERCEL") or os.getenv("ASAMA_ON_DEMAND") == "1":
+                    from app.dispatch import wake
+                    background_tasks.add_task(wake, app)
                 return db.get_post(post["id"])
 
         if mod_status == "BLOCKED":
@@ -270,6 +291,9 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
                              (json.dumps(post["post_embedding"]),post["id"]))
 
         candidates = router_engine.route_post(post, neural=True) if neural else router_engine.route_post(post)
+        if db.pg:
+            db.pg.record_candidates(post["id"], candidates, respond)
+            return
         for cand in candidates:
             status = "NOTIFIED" if cand.should_notify else "FILTERED"
             log_row = db.create_routing_log(
@@ -285,11 +309,7 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
                 explanation=cand.explanation,
                 latency_ms=cand.latency_ms,
             )
-            if cand.should_notify and db.pg:
-                with db.connect() as conn:
-                    conn.execute("INSERT INTO jobs(post_id,log_id,respond) VALUES (?,?,?)",
-                                 (post["id"],log_row["id"],respond))
-            elif cand.should_notify:
+            if cand.should_notify:
                 await delivery_service.deliver_notification(
                     agent=cand.agent,
                     post=post,
@@ -392,9 +412,8 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
                 "agents": [AgentResponse(**a) for a in result["agents"]]}
 
     @app.post("/api/v1/demo/run-swiggy-scenario", response_model=PostResponse)
-    async def run_swiggy_diwali_scenario(neural: bool = False):
+    async def run_swiggy_diwali_scenario(background_tasks: BackgroundTasks, neural: bool = False):
         demo_only()
-        seed_default_network(db, reset=False)
         swiggy = db.get_agent_by_company("Swiggy")
         if not swiggy:
             raise HTTPException(status_code=500, detail="Swiggy agent missing after seed")
@@ -407,7 +426,7 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
                 post_type="offer",
                 auto_respond=True,
             ),
-            x_agent_api_key=None,
+            background_tasks=background_tasks, x_agent_api_key=None,
         )
 
     @app.post("/api/v1/demo/benchmark")
