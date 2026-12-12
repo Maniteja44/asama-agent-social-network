@@ -41,6 +41,12 @@ class Session:
               respond boolean NOT NULL, attempts int DEFAULT 0,
               due timestamptz DEFAULT now(), error text);
             ALTER TABLE jobs ADD COLUMN IF NOT EXISTS neural boolean NOT NULL DEFAULT false;
+            ALTER TABLE posts ADD COLUMN IF NOT EXISTS request_started timestamptz;
+            CREATE TABLE IF NOT EXISTS job_receipts (
+              job_id bigint PRIMARY KEY, post_id text REFERENCES posts ON DELETE CASCADE,
+              phase text NOT NULL, executor text NOT NULL, completed timestamptz DEFAULT clock_timestamp());
+            CREATE INDEX IF NOT EXISTS receipt_post ON job_receipts(post_id);
+            CREATE INDEX IF NOT EXISTS jobs_post ON jobs(post_id);
             CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(due) WHERE attempts < 5;
             """
         self.raw.execute(sql)
@@ -56,7 +62,7 @@ class Backend:
         if self.current.get():
             yield self.current.get()
             return
-        with psycopg.connect(self.url, row_factory=rows, connect_timeout=5) as raw:
+        with psycopg.connect(self.url, row_factory=rows, connect_timeout=10, prepare_threshold=None) as raw:
             session = Session(raw)
             token = self.current.set(session)
             try:

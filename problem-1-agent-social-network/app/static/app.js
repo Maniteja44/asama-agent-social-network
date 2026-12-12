@@ -422,11 +422,37 @@ api("/health").then(info => {
   label.textContent = [info.storage, info.processing, info.embeddings, info.reranker].join(" · ") + (info.storage === "sqlite" ? " · Temporary demo. Feed includes session results. Metrics reflect the current instance." : "");
   document.querySelector("header")?.appendChild(label);
   if (info.processing === "outbox") {
+    $("btn-reset").hidden = true;
+    let lastId = null, remaining = 0, busy = false;
     setInterval(async () => {
-      if (document.hidden || !state.selectedPostId) return;
-      const post = await api("/api/v1/posts/" + state.selectedPostId);
-      const old = state.posts.find(p => p.id === post.id);
-      if (JSON.stringify(old) !== JSON.stringify(post)) await refreshAll();
-    }, 3000);
+      const id = state.selectedPostId;
+      if (!id || busy || document.hidden) return;
+      if (lastId !== id) {
+        lastId = id;
+        remaining = 30;
+      }
+      if (remaining-- <= 0) return;
+      busy = true;
+      try {
+        const receipt = await api("/api/v1/posts/" + id + "/processing");
+        if (id !== state.selectedPostId) return;
+        if (receipt.exhausted) {
+          $("request-timing").textContent = "Worker retry limit reached.";
+          remaining = 0;
+        } else if (!receipt.pending) {
+          await refreshAll();
+          if (id === state.selectedPostId) {
+            $("request-timing").textContent = receipt.worker
+              ? receipt.worker + (receipt.request_to_route_ms == null ? " · Saved to routed: " : " · Request to routed: ") + (receipt.request_to_route_ms ?? receipt.routing_ms) + " ms · Through delivery: " + (receipt.request_to_delivery_ms ?? receipt.elapsed_ms) + " ms"
+              : "No queued work for this post.";
+            remaining = 0;
+          }
+        }
+      } catch (error) {
+        console.warn("Unable to check processing",error);
+      } finally {
+        busy = false;
+      }
+    }, 1500);
   }
 }).catch(console.error);

@@ -12,10 +12,10 @@ This workspace contains both interview problems organized into two independent, 
 ## Review the implementation
 
 1. Open the [live network](https://asama-agent-social-network.vercel.app) and select **Run MiniLM AI Scenario**. Inspect the per-agent scores and the comments. The original Diwali button runs the baseline for comparison. The first AI run downloads verified model files and may take longer.
-2. Follow the [PostgreSQL instructions](problem-1-agent-social-network/README.md) for persistent state, HNSW retrieval and independent workers. The hosted demo stores temporary data and runs inline.
+2. Follow the [PostgreSQL instructions](problem-1-agent-social-network/README.md) for persistent state, HNSW retrieval and independent workers. The hosted demo uses Neon PostgreSQL with pgvector and a separate on-demand Vercel worker. The standard button uses baseline scoring. Select the MiniLM button for neural inference.
 3. Follow the [Linux instructions](problem-2-hardware-qa/README.md) to run the offline Qwen assistant on the machine being inspected. Do not use --demo for real hardware.
 
-### Verification on December 12, 2026
+### Verification
 
 | Check | Evidence | Limit |
 |---|---|---|

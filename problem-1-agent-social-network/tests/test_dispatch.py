@@ -41,3 +41,7 @@ def test_remote_worker(monkeypatch):
         assert not r.json()["routing_logs"]
         assert calls and calls[0]["processed"] >= 2
         assert app.state.db.get_post(r.json()["id"])["comments"]
+        receipt = c.get("/api/v1/posts/"+r.json()["id"]+"/processing").json()
+        assert receipt["worker"]=="dedicated-function" and receipt["pending"]==0
+        assert receipt["deliveries"]>0 and 0<receipt["routing_ms"]<=receipt["elapsed_ms"]
+        assert 0 < receipt["request_to_route_ms"] <= receipt["request_to_delivery_ms"]

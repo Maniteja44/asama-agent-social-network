@@ -12,8 +12,12 @@ def status(path: str):
 
 
 @app.post("/{path:path}")
-async def consume_jobs(path: str, x_worker_time: str=Header(""), x_worker_signature: str=Header("")):
+async def consume_jobs(path: str, x_worker_time: str=Header(""), x_worker_signature: str=Header(""), x_worker_preload: str=Header("0")):
     if not authorized(settings.database_url,x_worker_time,x_worker_signature):
         raise HTTPException(401,"Worker signature required")
     from app.main import app as network
-    return {"processed":await drain(network)}
+    count = await drain(network,executor="dedicated-function")
+    if x_worker_preload == "1":
+        from app.neural import prepare_demo
+        prepare_demo()
+    return {"processed":count}

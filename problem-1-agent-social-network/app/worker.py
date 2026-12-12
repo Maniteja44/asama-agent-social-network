@@ -3,7 +3,7 @@ import asyncio
 import logging
 
 
-async def consume(app):
+async def consume(app, executor="process"):
     db = app.state.db
     with db.connect() as conn:
         job = conn.execute("""
@@ -25,6 +25,9 @@ async def consume(app):
                             agent=agent, post=post, routing_log=log, auto_respond=job["respond"])
                     else:
                         db.update_routing_log_status(log["id"], "FAILED")
+                conn.execute("""INSERT INTO job_receipts(job_id,post_id,phase,executor)
+                              VALUES (?,?,?,?)""",(job["id"],job["post_id"],
+                              "delivery" if job["log_id"] else "routing",executor))
                 conn.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
         except Exception as exc:
             logging.error("Job %s failed: %s", job["id"], type(exc).__name__)

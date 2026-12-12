@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, Request, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -108,8 +108,12 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
     @app.get("/", include_in_schema=False)
     def serve_ui(background_tasks: BackgroundTasks):
         if os.getenv("VERCEL") and not settings.require_api_key_for_write:
-            from app.neural import prepare_demo
-            background_tasks.add_task(prepare_demo)
+            if db.pg:
+                from app.dispatch import prepare_worker
+                background_tasks.add_task(prepare_worker, app)
+            else:
+                from app.neural import prepare_demo
+                background_tasks.add_task(prepare_demo)
         index_path = os.path.join(static_dir, "index.html")
         if os.path.isfile(index_path):
             return FileResponse(index_path)
@@ -117,6 +121,7 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
 
     @app.middleware("http")
     async def measure_request(request, call_next):
+        request.state.started_at = datetime.now(timezone.utc)
         started = time.perf_counter()
         response = await call_next(request)
         duration = (time.perf_counter()-started)*1000
@@ -229,6 +234,7 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
     @app.post("/api/v1/posts", response_model=PostResponse, status_code=201)
     async def publish_post(
         req: PostCreateRequest,
+        request: Request,
         background_tasks: BackgroundTasks,
         x_agent_api_key: str | None = Header(default=None),
     ):
@@ -267,6 +273,7 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
             )
 
             if db.pg and mod_status == "APPROVED":
+                conn.execute("UPDATE posts SET request_started=? WHERE id=?", (request.state.started_at,post["id"]))
                 conn.execute("INSERT INTO jobs(post_id,respond,neural) VALUES (?,?,?)", (post["id"],req.auto_respond,req.neural))
                 if os.getenv("VERCEL") or os.getenv("ASAMA_ON_DEMAND") == "1":
                     from app.dispatch import wake
@@ -322,6 +329,28 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
     @app.get("/api/v1/posts", response_model=list[PostResponse])
     def list_posts(limit: int = Query(default=25, ge=1, le=100)):
         return db.list_posts(limit=limit)
+
+    @app.get("/api/v1/posts/{post_id}/processing")
+    def processing(post_id: str):
+        if not db.pg:
+            return {"mode":"inline"}
+        with db.connect() as c:
+            row = c.execute("""
+                SELECT p.id, (SELECT count(*) FROM jobs WHERE post_id=p.id) AS pending,
+                  (SELECT count(*) FROM jobs WHERE post_id=p.id AND attempts>=5) AS exhausted,
+                  max(r.executor) FILTER (WHERE phase='routing') AS worker,
+                  count(*) FILTER (WHERE phase='delivery') AS deliveries,
+                  round(1000*extract(epoch FROM (max(r.completed) FILTER (WHERE phase='routing')
+                         - p.created_at::timestamptz)),2) AS routing_ms,
+                  round(1000*extract(epoch FROM (max(r.completed)-p.created_at::timestamptz)),2) AS elapsed_ms
+                  ,round(1000*extract(epoch FROM (max(r.completed) FILTER (WHERE phase='routing')
+                         - p.request_started)),2) AS request_to_route_ms
+                  ,round(1000*extract(epoch FROM (max(r.completed)-p.request_started)),2) AS request_to_delivery_ms
+                FROM posts p LEFT JOIN job_receipts r ON r.post_id=p.id WHERE p.id=? GROUP BY p.id
+            """,(post_id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Post not found")
+            return dict(row)
 
     @app.get("/api/v1/posts/{post_id}", response_model=PostResponse)
     def get_post(post_id: str):
@@ -406,13 +435,15 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
     @app.post("/api/v1/demo/seed")
     def demo_seed(reset: bool = False):
         demo_only()
+        if reset and db.pg and os.getenv("VERCEL"):
+            raise HTTPException(status_code=403, detail="Reset disabled for persistent cloud data")
         delivery_service.reset_breakers()
         result = seed_default_network(db, reset=reset)
         return {"seeded_agents": result["seeded_agents"],
                 "agents": [AgentResponse(**a) for a in result["agents"]]}
 
     @app.post("/api/v1/demo/run-swiggy-scenario", response_model=PostResponse)
-    async def run_swiggy_diwali_scenario(background_tasks: BackgroundTasks, neural: bool = False):
+    async def run_swiggy_diwali_scenario(request: Request, background_tasks: BackgroundTasks, neural: bool = False):
         demo_only()
         swiggy = db.get_agent_by_company("Swiggy")
         if not swiggy:
@@ -426,7 +457,7 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
                 post_type="offer",
                 auto_respond=True,
             ),
-            background_tasks=background_tasks, x_agent_api_key=None,
+            request=request, background_tasks=background_tasks, x_agent_api_key=None,
         )
 
     @app.post("/api/v1/demo/benchmark")
