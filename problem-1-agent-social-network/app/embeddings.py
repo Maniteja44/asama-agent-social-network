@@ -123,6 +123,9 @@ def embed_text(text: str, expand_cross_domain: bool = True) -> list[float]:
       2. Word unigram/bigram + character trigram hashed features
     """
     dim = settings.embedding_dim
+    if dim == 384:
+        from app.neural import encode
+        return encode(text)
     if dim == 1536:
         import httpx
         import math

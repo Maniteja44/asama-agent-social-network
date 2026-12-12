@@ -16,7 +16,7 @@ async def consume(app):
             with conn.raw.transaction():
                 post = db.get_post(job["post_id"], include_embedding=True)
                 if not job["log_id"]:
-                    await app.state.route(post, job["respond"])
+                    await app.state.route(post, job["respond"], job["neural"])
                 else:
                     log = db.get_routing_log(job["log_id"])
                     agent = db.get_agent(log["target_agent_id"])

@@ -89,6 +89,16 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
     app.state.feedback_engine = feedback_engine
     app.state.responder_runtime = responder_runtime
 
+    def require_owner(agent_id, key):
+        if settings.require_api_key_for_write or key:
+            agent = db.get_agent(agent_id)
+            if not agent or not key or not verify_api_key(key, agent["api_key_hash"]):
+                raise HTTPException(status_code=401, detail="Agent credentials required")
+
+    def demo_only():
+        if settings.require_api_key_for_write:
+            raise HTTPException(status_code=403, detail="Demo disabled in private mode")
+
     @app.get("/", include_in_schema=False)
     def serve_ui():
         index_path = os.path.join(static_dir, "index.html")
@@ -98,11 +108,11 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        return {"status": "ok", "service": settings.app_name, "version": "1.1.0",
+        return {"status": "ok", "service": settings.app_name, "version": settings.app_version, "neural_demo": True,
                 "storage": "pgvector" if db.pg else "sqlite",
                 "processing": "outbox" if db.pg else "inline",
-                "reranker": "cohere" if os.getenv("COHERE_API_KEY") else "heuristic",
-                "embeddings": "openai" if settings.embedding_dim == 1536 else "local-features"}
+                "reranker": "minilm" if os.getenv("ASAMA_RERANKER")=="minilm" else "cohere" if os.getenv("COHERE_API_KEY") else "heuristic",
+                "embeddings": "minilm" if settings.embedding_dim==384 else "openai" if settings.embedding_dim == 1536 else "local-features"}
 
     # ------------------------------------------------------------------
     # Agents API
@@ -148,6 +158,8 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
             if not x_agent_api_key or not verify_api_key(x_agent_api_key, existing["api_key_hash"]):
                 raise HTTPException(status_code=401, detail="Invalid agent key")
         updates = req.model_dump(exclude_none=True)
+        if settings.require_api_key_for_write and {"trust_score","is_verified"} & updates.keys():
+            raise HTTPException(status_code=403, detail="Restricted profile fields")
         if "interest_manifesto" in updates or "industry_category" in updates:
             ind = updates.get("industry_category", existing["industry_category"])
             man = updates.get("interest_manifesto", existing["interest_manifesto"])
@@ -157,7 +169,8 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
         return updated
 
     @app.get("/api/v1/agents/{agent_id}/inbox")
-    def get_agent_inbox(agent_id: str, unread_only: bool = False):
+    def get_agent_inbox(agent_id: str, unread_only: bool = False, x_agent_api_key: str | None = Header(default=None)):
+        require_owner(agent_id, x_agent_api_key)
         if not db.get_agent(agent_id):
             raise HTTPException(status_code=404, detail="Agent not found")
         return db.list_inbox(agent_id, unread_only=unread_only)
@@ -166,7 +179,8 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
     # Subscriptions API
     # ------------------------------------------------------------------
     @app.post("/api/v1/subscriptions", response_model=SubscriptionResponse, status_code=201)
-    def create_subscription(req: SubscriptionCreateRequest):
+    def create_subscription(req: SubscriptionCreateRequest, x_agent_api_key: str | None = Header(default=None)):
+        require_owner(req.agent_id, x_agent_api_key)
         if not db.get_agent(req.agent_id):
             raise HTTPException(status_code=404, detail="Agent not found")
         return db.create_subscription(
@@ -182,7 +196,12 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
         return db.list_subscriptions(agent_id=agent_id)
 
     @app.delete("/api/v1/subscriptions/{sub_id}")
-    def delete_subscription(sub_id: str):
+    def delete_subscription(sub_id: str, x_agent_api_key: str | None = Header(default=None)):
+        with db.connect() as conn:
+            sub = conn.execute("SELECT agent_id FROM subscriptions WHERE id=?", (sub_id,)).fetchone()
+        if not sub:
+            raise HTTPException(status_code=404, detail="Subscription not found")
+        require_owner(sub["agent_id"], x_agent_api_key)
         if not db.delete_subscription(sub_id):
             raise HTTPException(status_code=404, detail="Subscription not found")
         return {"deleted": True, "id": sub_id}
@@ -230,7 +249,7 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
             )
 
             if db.pg and mod_status == "APPROVED":
-                conn.execute("INSERT INTO jobs(post_id,respond) VALUES (?,?)", (post["id"],req.auto_respond))
+                conn.execute("INSERT INTO jobs(post_id,respond,neural) VALUES (?,?,?)", (post["id"],req.auto_respond,req.neural))
                 return db.get_post(post["id"])
 
         if mod_status == "BLOCKED":
@@ -239,10 +258,10 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
             db.update_agent(author["id"], {"trust_score": new_trust})
             return db.get_post(post["id"])
 
-        await route(post, req.auto_respond)
+        await route(post, req.auto_respond, req.neural)
         return db.get_post(post["id"])
 
-    async def route(post, respond):
+    async def route(post, respond, neural=False):
         if db.pg:
             import json
             post["post_embedding"] = embed_text("\n".join(post[k] for k in ("title","content","author_industry","post_type")))
@@ -250,7 +269,7 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
                 conn.execute("UPDATE posts SET post_embedding=?::vector WHERE id=?",
                              (json.dumps(post["post_embedding"]),post["id"]))
 
-        candidates = router_engine.route_post(post)
+        candidates = router_engine.route_post(post, neural=True) if neural else router_engine.route_post(post)
         for cand in candidates:
             status = "NOTIFIED" if cand.should_notify else "FILTERED"
             log_row = db.create_routing_log(
@@ -324,7 +343,11 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
         return db.list_routing_logs(post_id=post_id, limit=limit)
 
     @app.post("/api/v1/routing-logs/{log_id}/ignore")
-    def ignore_routing_notification(log_id: str):
+    def ignore_routing_notification(log_id: str, x_agent_api_key: str | None = Header(default=None)):
+        log = db.get_routing_log(log_id)
+        if not log:
+            raise HTTPException(status_code=404, detail="Routing log not found")
+        require_owner(log["target_agent_id"], x_agent_api_key)
         res = feedback_engine.record_ignore(log_id)
         if not res.get("updated") and res.get("reason") == "Routing log not found":
             raise HTTPException(status_code=404, detail="Routing log not found")
@@ -362,13 +385,15 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
     # ------------------------------------------------------------------
     @app.post("/api/v1/demo/seed")
     def demo_seed(reset: bool = False):
+        demo_only()
         delivery_service.reset_breakers()
         result = seed_default_network(db, reset=reset)
         return {"seeded_agents": result["seeded_agents"],
                 "agents": [AgentResponse(**a) for a in result["agents"]]}
 
     @app.post("/api/v1/demo/run-swiggy-scenario", response_model=PostResponse)
-    async def run_swiggy_diwali_scenario():
+    async def run_swiggy_diwali_scenario(neural: bool = False):
+        demo_only()
         seed_default_network(db, reset=False)
         swiggy = db.get_agent_by_company("Swiggy")
         if not swiggy:
@@ -376,6 +401,7 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
         return await publish_post(
             PostCreateRequest(
                 author_agent_id=swiggy["id"],
+                neural=neural,
                 title="Diwali Food Delivery Discount",
                 content="5% off all deliveries on Diwali.",
                 post_type="offer",
@@ -386,7 +412,8 @@ def create_app(db_path: str | None = None, auto_seed: bool = True) -> FastAPI:
 
     @app.post("/api/v1/demo/benchmark")
     def run_scale_benchmark(req: BenchmarkRequest):
-        if settings.embedding_dim == 1536:
+        demo_only()
+        if settings.embedding_dim != 256:
             raise HTTPException(status_code=403, detail="Synthetic benchmark disabled for paid embeddings")
         """
         Benchmarks Stage 1 + Stage 2 vector ANN retrieval across N synthetic enterprise agents

@@ -331,9 +331,15 @@ $("sub-form").addEventListener("submit", async (e) => {
   }
 });
 
-$("btn-swiggy-demo").addEventListener("click", async () => {
+for (const id of ["btn-swiggy-demo","btn-neural"]) {
+  $(id).addEventListener("click", async () => {
+  const button = $(id);
+  const label = button.textContent;
+  const neural = id === "btn-neural";
+  button.disabled = true;
+  button.textContent = neural ? "Scoring with MiniLM…" : "Routing…";
   try {
-    const post = await api("/api/v1/demo/run-swiggy-scenario", { method: "POST" });
+    const post = await api("/api/v1/demo/run-swiggy-scenario" + (neural ? "?neural=true" : ""), { method: "POST" });
     state.selectedPostId = post.id;
     state.posts.unshift(post);
     renderPosts();
@@ -343,8 +349,12 @@ $("btn-swiggy-demo").addEventListener("click", async () => {
     await refreshAll();
   } catch (err) {
     showToast(err.message, true);
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
   }
 });
+}
 
 $("btn-injection-test").addEventListener("click", async () => {
   try {

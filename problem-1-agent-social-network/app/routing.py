@@ -70,7 +70,7 @@ class RelevanceRouter:
     def __init__(self, db: Database) -> None:
         self.db = db
 
-    def route_post(self, post: dict[str, Any], threshold: float | None = None) -> list[RoutingCandidateResult]:
+    def route_post(self, post: dict[str, Any], threshold: float | None = None, *, neural=False) -> list[RoutingCandidateResult]:
         t0 = time.perf_counter()
         cutoff = threshold if threshold is not None else settings.rerank_threshold
 
@@ -134,7 +134,26 @@ class RelevanceRouter:
         scored_stage2.sort(key=lambda x: x[1], reverse=True)
         top_k = scored_stage2[: settings.top_k_candidates]
         from app.rank import rerank
-        scores = rerank(post_text, [a for a, _, _ in top_k], subs_by_agent)
+        import os
+        neural = neural or os.getenv("ASAMA_RERANKER") == "minilm"
+        if neural and top_k:
+            from app.neural import score, infer
+            import math
+            docs = [a["interest_manifesto"] + " " + " ".join(s["topic"] for s in subs_by_agent.get(a["id"], []))
+                    for a, _, _ in top_k]
+            values = score(post_text, docs)
+            # MS MARCO probabilities are query-dependent. Use relative log-odds
+            # alongside independent domain signals, never as calibrated confidence.
+            logits = [math.log(max(v,1e-9)/max(1-v,1e-9)) for v in values]
+            peak = max(logits)
+            scores = {a["id"]: (v, math.exp((z-peak)/6))
+                      for (a,_,_),v,z in zip(top_k,values,logits)}
+            if settings.embedding_dim != 384:
+                dense = infer("sentence-transformers",[post_text]+docs)
+                dense_scores = {a["id"]:max(0,cosine_similarity(dense[0],v))
+                                for (a,_,_),v in zip(top_k,dense[1:])}
+        else:
+            scores = rerank(post_text, [a for a, _, _ in top_k], subs_by_agent)
         top_k_ids = {a["id"] for a, _, _ in top_k}
 
         # ---- STAGE 3: High-Precision Cross-Domain Reranker ----
@@ -198,7 +217,12 @@ class RelevanceRouter:
 
             # Joint rerank score: blends dense ANN similarity + cross-domain partnership complementarity
             raw_rerank = min(1.0, 0.42 * vec_score + 0.68 * comp_score)
-            if scores:
+            if neural:
+                probability, relative = scores[agent["id"]]
+                dense_sim = vec_score if settings.embedding_dim == 384 else dense_scores[agent["id"]]
+                raw_rerank = 0.55 * comp_score + 0.30 * relative + 0.15 * dense_sim
+                comp_reasons = [f"MiniLM cross-encoder={probability:.6f}, dense={dense_sim:.3f}"]
+            elif scores:
                 raw_rerank = scores[agent["id"]]
                 comp_reasons = ["Cohere rerank"]
             # Apply trust weighting and learned feedback delta

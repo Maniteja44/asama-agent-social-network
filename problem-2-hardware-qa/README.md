@@ -61,3 +61,18 @@ hardware-qa
 The command inspects the Linux host running it. Containers and VMs expose only their own view. Never run the assistant as root. DMI uses a fixed noninteractive command if permitted. Otherwise only OS memory totals may be available. Board capacity does not establish a per-slot maximum or prove replaceability.
 
 Check the source and tool_selection_mode fields. Fixture results use --demo. A model outage, invalid arguments, missing evidence or unsupported numbers trigger model_failed_local_fallback. With no model selected, offline_fallback uses local rules. Model prose can still misinterpret evidence, so compare hardware_data before making upgrade decisions. Restart to refresh cached readings. For private use, choose a downloaded local model, keep Ollama on loopback port 11434 and leave HW_ALLOW_CLOUD unset.
+
+## Verified offline Qwen function calling
+
+Use a Linux virtual environment with Python 3.12. The first download requires internet and about 1.1 GB for the model. Keep the model outside the Git repository. Install a compatible llama-cpp-python CPU wheel or use a local C++ build toolchain.
+
+```bash
+python -m pip install '.[offline]' pytest
+export HW_GGUF="$HOME/qwen2.5-1.5b-instruct-q4_k_m.gguf"
+curl -fL https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q4_k_m.gguf -o "$HW_GGUF"
+echo "6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e  $HW_GGUF" | sha256sum -c - || exit 1
+hardware-qa --ask "What processor powers this machine?" --json
+TEST_GGUF="$HW_GGUF" python -m pytest tests/test_agent.py::test_gguf_real_host
+```
+
+HW_GGUF takes precedence over Ollama and cloud settings. Qwen selects one discovered zero-argument function per turn via constrained JSON. The executor validates its name and arguments. The answer is formatted directly from parsed evidence. Ask about CPU and memory in separate turns. Look for gguf_function_calling, source host, and the executed or cached tool names. Unset HW_GGUF before running the mocked provider tests.

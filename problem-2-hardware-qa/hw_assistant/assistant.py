@@ -108,7 +108,20 @@ class HardwareQAAssistant:
         tools_cached: list[str] = []
 
         self.mode = "offline_fallback"
-        if os.getenv("OLLAMA_MODEL") or (os.getenv("HW_ALLOW_CLOUD") == "1" and os.getenv("OPENAI_API_KEY")):
+        if os.getenv("HW_GGUF"):
+            try:
+                from hw_assistant.local import choose
+                names = choose(os.environ["HW_GGUF"], self._function_tools(), self.history, question)
+                for name in names:
+                    self._run_agent_tool(name, executed_now, tools_cached)
+                self.mode = "gguf_function_calling"
+                answer = self._grounded_deterministic_answer(question, names)
+                if names and "cannot determine" in answer and "error" not in self.cached_hardware[names[0]]:
+                    answer = json.dumps(self.cached_hardware[names[0]],ensure_ascii=False)
+            except (ImportError,RuntimeError,ValueError,OSError,TypeError,KeyError,IndexError):
+                self.mode = "model_failed_local_fallback"
+                answer = self._offline_fallback(question, executed_now, tools_cached)
+        elif os.getenv("OLLAMA_MODEL") or (os.getenv("HW_ALLOW_CLOUD") == "1" and os.getenv("OPENAI_API_KEY")):
             try:
                 answer = self._agent_loop(question, executed_now, tools_cached)
             except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, AttributeError):
@@ -252,6 +265,9 @@ class HardwareQAAssistant:
 
     def _grounded_deterministic_answer(self, question: str, needed_tools: list[str]) -> str:
         q = question.lower()
+        if self.mode == "gguf_function_calling" and needed_tools:
+            q = {"get_cpu_info":"cpu","get_memory_summary":"ram","get_dmi_memory":"ram "+q,
+                 "get_block_devices":"storage "+q,"get_gpu_info":"gpu"}[needed_tools[0]]
         if not needed_tools:
             return (
                 "I cannot determine this hardware detail from system data. "

@@ -40,6 +40,7 @@ class Session:
               log_id text REFERENCES routing_logs ON DELETE CASCADE,
               respond boolean NOT NULL, attempts int DEFAULT 0,
               due timestamptz DEFAULT now(), error text);
+            ALTER TABLE jobs ADD COLUMN IF NOT EXISTS neural boolean NOT NULL DEFAULT false;
             CREATE INDEX IF NOT EXISTS jobs_ready ON jobs(due) WHERE attempts < 5;
             """
         self.raw.execute(sql)

@@ -58,3 +58,23 @@ def test_private_mode(monkeypatch,agent):
 
 def test_incomplete_topology():
     assert "error" in parse_dmidecode_memory("Number Of Devices: 2\nSize: Unknown")
+
+
+def test_gguf_real_host(monkeypatch):
+    import os
+    path = os.getenv("TEST_GGUF")
+    if not path:
+        pytest.skip("Set TEST_GGUF to Qwen2.5-1.5B-Instruct Q4_K_M on Linux")
+    monkeypatch.setenv("HW_GGUF",path)
+    monkeypatch.setattr(httpx.Client,"post",lambda *a,**kw:pytest.fail("unexpected network call"))
+    assistant = HardwareQAAssistant()
+    cpu = assistant.ask("What processor powers this machine?")
+    mem = assistant.ask("How much RAM is available?")
+    repeat = assistant.ask("What CPU do I have?")
+    assert all(r["tool_selection_mode"]=="gguf_function_calling" and r["source"]=="host"
+               for r in (cpu,mem,repeat))
+    assert cpu["tools_executed"]==["get_cpu_info"]
+    assert mem["tools_executed"]==["get_memory_summary"]
+    assert repeat["tools_cached"]==["get_cpu_info"]
+    assert cpu["hardware_data"]["get_cpu_info"]["model_name"] in cpu["answer"]
+    assert mem["hardware_data"]["get_memory_summary"]["total_gb"]>0

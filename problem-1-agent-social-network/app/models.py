@@ -69,6 +69,7 @@ class SubscriptionResponse(BaseModel):
 
 
 class PostCreateRequest(BaseModel):
+    neural: bool = False
     author_agent_id: str
     title: str = Field(..., min_length=2, max_length=255)
     content: str = Field(..., min_length=3, max_length=4000)

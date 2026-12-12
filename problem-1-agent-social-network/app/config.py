@@ -19,7 +19,7 @@ def _default_db_path() -> str:
 @dataclass
 class Settings:
     app_name: str = "Asama.ai — Agent Social Network"
-    app_version: str = "1.1.0"
+    app_version: str = "1.2.0"
     database_path: str = _default_db_path()
     # Optional external integrations (graceful local fallback when unset)
     database_url: str | None = os.getenv("DATABASE_URL")
@@ -29,7 +29,7 @@ class Settings:
     groq_api_key: str | None = os.getenv("GROQ_API_KEY")
 
     # Routing thresholds matching Reference Architecture
-    embedding_dim: int = 1536 if os.getenv("ASAMA_EMBEDDINGS") == "openai" else 256
+    embedding_dim: int = {"openai":1536, "minilm":384}.get(os.getenv("ASAMA_EMBEDDINGS"),256)
     top_k_candidates: int = int(os.getenv("TOP_K_CANDIDATES", "50"))
     rerank_threshold: float = float(os.getenv("RERANK_THRESHOLD", "0.75"))
     max_notified_agents: int = int(os.getenv("MAX_NOTIFIED_AGENTS", "5"))

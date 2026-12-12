@@ -18,6 +18,8 @@ services:
       COHERE_API_KEY: ${COHERE_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ASAMA_EMBEDDINGS: ${ASAMA_EMBEDDINGS:-local}
+      ASAMA_RERANKER: ${ASAMA_RERANKER:-}
+      REQUIRE_API_KEY: ${REQUIRE_API_KEY:-false}
       WEBHOOK_HOSTS: ${WEBHOOK_HOSTS:-}
     depends_on:
       postgres:
